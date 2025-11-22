@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <title>Metoda Simplex – przykłady z raportu</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 20px;
+      max-width: 1100px;
+    }
+    h1 {
+      font-size: 24px;
+      margin-bottom: 10px;
+    }
+    h2 {
+      font-size: 18px;
+      margin-top: 25px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 80px;
+      font-family: monospace;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    .col {
+      flex: 1 1 320px;
+    }
+    button {
+      padding: 8px 16px;
+      cursor: pointer;
+      border-radius: 4px;
+      border: 1px solid #ccc;
+      background: #f4f4f4;
+      margin-right: 10px;
+    }
+    button:hover {
+      background: #e0e0e0;
+    }
+    select {
+      padding: 4px 8px;
+      margin-left: 6px;
+      margin-right: 20px;
+    }
+    #status, #solution {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 4px;
+      background: #f9f9f9;
+      border: 1px solid #ddd;
+      white-space: pre-wrap;
+    }
+    #iterationInfo, #exampleDescription {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 4px;
+      background: #fdfdfd;
+      border: 1px solid #ddd;
+      font-family: monospace;
+      white-space: pre-wrap;
+    }
+    #exampleDescription {
+      font-family: Arial, sans-serif;
+      white-space: normal;
+    }
+  </style>
+</head>
+<body>
+
+<h1>Metoda Simplex – interaktywne przykłady</h1>
+
+<p>
+  Rozwiązujemy zadania programowania liniowego w <b>postaci minimalizacyjnej</b>:
+  <code>min cᵀ x, p.o. Ax = b, x ≥ 0</code>.
+</p>
+
+<p>
+  <b>Wybierz metodę:</b>
+  <select id="methodSelect">
+    <option value="simplex">Zwykły simplex (1-fazowy, znana baza)</option>
+    <option value="twoPhase">Dwufazowy (zadanie pomocnicze)</option>
+    <option value="dual">Dualny (zadanie dualne dla max-flow)</option>
+  </select>
+
+  <b>Przykład:</b>
+  <select id="exampleSelect">
+    <option value="none">(własne dane)</option>
+    <option value="raport_simplex">Przykład 2.1 – simplex, A w postaci kanonicznej</option>
+    <option value="raport_twoPhase">Przykład 2.2 – metoda dwufazowa</option>
+    <option value="raport_maxFlowDual">Przykład 2.3 – max-flow / min-cut (dualizm)</option>
+  </select>
+</p>
+
+<div id="exampleDescription">
+  Wybierz przykład z listy powyżej, aby automatycznie wstawić macierze A, b, c 
+  i zobaczyć przebieg metody.
+</div>
+
+<div class="row">
+  <div class="col">
+    <h2>Macierz A</h2>
+    <!-- domyślnie: przykład 2.1 z raportu -->
+    <textarea id="inputA" spellcheck="false">1 0 1 2
+0 1 1 3</textarea>
+  </div>
+  <div class="col">
+    <h2>Wektor b</h2>
+    <textarea id="inputB" spellcheck="false">3
+4</textarea>
+
+    <h2>Wektor c (min cᵀ x)</h2>
+    <textarea id="inputC" spellcheck="false">1
+1
+0
+0</textarea>
+  </div>
+</div>
+
+<button id="solveBtn">Rozwiąż</button>
+<button id="nextIterBtn" disabled>Następna iteracja</button>
+
+<div id="status"></div>
+<div id="solution"></div>
+<div id="iterationInfo"></div>
+
+<script>
+  /********** Funkcje pomocnicze: parsowanie wejścia **********/
+  function parseMatrix(text) {
+    const rows = text
+      .trim()
+      .split(/\n+/)
+      .map(line => line.trim())
+      .filter(line => line.length > 0);
+
+    if (rows.length === 0) {
+      throw new Error("Macierz A jest pusta.");
+    }
+
+    const matrix = rows.map(line => {
+      const parts = line.split(/[\s,;]+/).filter(x => x.length > 0);
+      if (parts.length === 0) {
+        throw new Error("Nieprawidłowy wiersz w macierzy A.");
+      }
+      return parts.map(x => {
+        const v = parseFloat(x);
+        if (Number.isNaN(v)) {
+          throw new Error("Nie udało się zinterpretować liczby w macierzy A: \"" + x + "\"");
+        }
+        return v;
+      });
+    });
+
+    const nCols = matrix[0].length;
+    for (const row of matrix) {
+      if (row.length !== nCols) {
+        throw new Error("Wszystkie wiersze macierzy A muszą mieć tę samą liczbę kolumn.");
+      }
+    }
+
+    return matrix;
+  }
+
+  function parseVector(text, name) {
+    const parts = text
+      .trim()
+      .split(/[\s,;]+/)
+      .filter(x => x.length > 0);
+    if (parts.length === 0) {
+      throw new Error("Wektor " + name + " jest pusty.");
+    }
+    const v = parts.map(x => {
+      const val = parseFloat(x);
+      if (Number.isNaN(val)) {
+        throw new Error("Nie udało się zinterpretować liczby w wektorze " + name + ": \"" + x + "\"");
+      }
+      return val;
+    });
+    return v;
+  }
+
+  /********** Funkcje macierzowe **********/
+  function cloneMatrix(A) {
+    return A.map(row => row.slice());
+  }
+
+  function identityMatrix(n) {
+    const I = [];
+    for (let i = 0; i < n; i++) {
+      const row = Array(n).fill(0);
+      row[i] = 1;
+      I.push(row);
+    }
+    return I;
+  }
+
+  function invertMatrix(A) {
+    const n = A.length;
+    const M = cloneMatrix(A);
+    const I = identityMatrix(n);
+
+    for (let col = 0; col < n; col++) {
+      let pivot = col;
+      for (let row = col + 1; row < n; row++) {
+        if (Math.abs(M[row][col]) > Math.abs(M[pivot][col])) {
+          pivot = row;
+        }
+      }
+      if (Math.abs(M[pivot][col]) < 1e-12) {
+        throw new Error("Macierz bazowa jest osobliwa (nieodwracalna).");
+      }
+
+      if (pivot !== col) {
+        [M[col], M[pivot]] = [M[pivot], M[col]];
+        [I[col], I[pivot]] = [I[pivot], I[col]];
+      }
+
+      const pivotVal = M[col][col];
+      for (let j = 0; j < n; j++) {
+        M[col][j] /= pivotVal;
+        I[col][j] /= pivotVal;
+      }
+
+      for (let row = 0; row < n; row++) {
+        if (row === col) continue;
+        const factor = M[row][col];
+        for (let j = 0; j < n; j++) {
+          M[row][j] -= factor * M[col][j];
+          I[row][j] -= factor * I[col][j];
+        }
+      }
+    }
+
+    return I;
+  }
+
+  function multiplyMatrixVector(A, v) {
+    return A.map(row => row.reduce((sum, val, j) => sum + val * v[j], 0));
+  }
+
+  function multiplyRowVectorMatrix(rowVec, M) {
+    const nCols = M[0].length;
+    const result = Array(nCols).fill(0);
+    for (let j = 0; j < nCols; j++) {
+      let sum = 0;
+      for (let i = 0; i < M.length; i++) {
+        sum += rowVec[i] * M[i][j];
+      }
+      result[j] = sum;
+    }
+    return result;
+  }
+
+  function argMin(arr) {
+    let minVal = arr[0];
+    let minIdx = 0;
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i] < minVal) {
+        minVal = arr[i];
+        minIdx = i;
+      }
+    }
+    return [minVal, minIdx];
+  }
+
+  /********** Znalezienie bazy tożsamościowej (dla zwykłego simpleksu) **********/
+  function findIdentityBasis(A, tol = 1e-8) {
+    const m = A.length;
+    const n = A[0].length;
+    const basis = [];
+
+    for (let j = 0; j < n; j++) {
+      const col = A.map(row => row[j]);
+      let ones = 0;
+      let zeros = 0;
+      for (let i = 0; i < m; i++) {
+        if (Math.abs(col[i] - 1) < tol) {
+          ones++;
+        } else if (Math.abs(col[i]) < tol) {
+          zeros++;
+        }
+      }
+      if (ones === 1 && zeros === m - 1) {
+        basis.push(j);
+        if (basis.length === m) break;
+      }
+    }
+
+    if (basis.length === m) return basis;
+    return null;
+  }
+
+  /********** Zadanie pomocnicze (zad_pom z raportu) **********/
+  function zadPom(A, b, c) {
+    const nRow = A.length;
+    const nZm = A[0].length;
+
+    const A_bar = A.map((row, i) => {
+      const artificial = Array.from({ length: nRow }, (_, j) => (i === j ? 1 : 0));
+      return [...row, ...artificial];
+    });
+
+    const b_bar = b.slice();
+    const c_bar = [
+      ...Array(nZm).fill(0),
+      ...Array(nRow).fill(1),
+    ];
+
+    const idx = [];
+    for (let k = nZm; k < nZm + nRow; k++) {
+      idx.push(k);
+    }
+
+    return { A_bar, b_bar, c_bar, idx };
+  }
+
+  /********** Simplex (jednofazowy, minimalizacja) **********/
+  function simplex(A, b, c, idx, options = {}) {
+    const maxIter = options.maxIter ?? 100;
+    const tol = options.tol ?? 1e-10;
+
+    const m = A.length;
+    const n = A[0].length;
+    const idxAll = Array.from({ length: n }, (_, j) => j);
+
+    const history = [];
+
+    for (let iter = 0; iter < maxIter; iter++) {
+      const idxNb = idxAll.filter(j => !idx.includes(j));
+
+      const c_b = idx.map(j => c[j]);
+      const c_d = idxNb.map(j => c[j]);
+
+      const B = A.map(row => idx.map(j => row[j]));
+      const D = A.map(row => idxNb.map(j => row[j]));
+
+      const B_inv = invertMatrix(B);
+
+      const lambda = multiplyRowVectorMatrix(c_b, B_inv); // c_B^T B^{-1}
+      const lambdaD = multiplyRowVectorMatrix(lambda, D);
+      const r = c_d.map((val, k) => val - lambdaD[k]);   // r = c_D^T - c_B^T B^{-1} D
+
+      const [minVal, minIdx] = argMin(r);
+
+      const xB = multiplyMatrixVector(B_inv, b);
+
+      history.push({
+        iter,
+        phase: options.phase ?? "",
+        idxBasis: idx.slice(),
+        idxNonBasis: idxNb.slice(),
+        reducedCosts: r.slice(),
+        enteringIndexInNb: minIdx,
+        enteringVar: idxNb[minIdx],
+        xB: xB.slice()
+      });
+
+      // warunek optymalności dla minimalizacji: r >= 0
+      if (minVal >= -tol) {
+        return { idx, status: "optimal", history };
+      }
+
+      const co_do_bazy = idxNb[minIdx];
+
+      const colEntering = A.map(row => row[co_do_bazy]);
+      const y = multiplyMatrixVector(B_inv, colEntering);
+
+      const B_inv_b = multiplyMatrixVector(B_inv, b);
+      const l = B_inv_b.map((val, i) =>
+        y[i] > tol ? val / y[i] : Infinity
+      );
+
+      const [minL, leavingPos] = argMin(l);
+      if (!isFinite(minL)) {
+        return { idx, status: "unbounded", history };
+      }
+
+      const co_z_bazy = idx[leavingPos];
+
+      idx = idx.filter(j => j !== co_z_bazy);
+      idx.push(co_do_bazy);
+    }
+
+    return { idx, status: "max_iter", history };
+  }
+
+  /********** Simplex dwufazowy **********/
+  function twoPhaseSimplex(A, b, c) {
+    const m = A.length;
+    const n = A[0].length;
+    const tol = 1e-8;
+
+    // faza 1 – zadanie pomocnicze
+    const { A_bar, b_bar, c_bar, idx: idxStart } = zadPom(A, b, c);
+    const res1 = simplex(A_bar, b_bar, c_bar, idxStart, { phase: 1 });
+
+    const B1 = A_bar.map(row => res1.idx.map(j => row[j]));
+    const B1_inv = invertMatrix(B1);
+    const xB1 = multiplyMatrixVector(B1_inv, b_bar);
+    const xBar = Array(A_bar[0].length).fill(0);
+    res1.idx.forEach((j, k) => {
+      xBar[j] = xB1[k];
+    });
+
+    let sumArtificial = 0;
+    for (let j = n; j < n + m; j++) {
+      sumArtificial += xBar[j];
+    }
+    if (sumArtificial > tol) {
+      return {
+        status: "infeasible",
+        message: "Zadanie jest nieosiągalne (Ax=b, x≥0 nie ma rozwiązania).",
+        history: res1.history
+      };
+    }
+
+    // budujemy bazę z kolumn oryginalnych
+    let basisOriginal = res1.idx.filter(j => j < n);
+    if (basisOriginal.length < m) {
+      const inBasis = new Set(basisOriginal);
+      for (let j = 0; j < n; j++) {
+        if (inBasis.has(j)) continue;
+        const col = A.map(row => row[j]);
+        let ones = 0;
+        let zeros = 0;
+        for (let i = 0; i < m; i++) {
+          if (Math.abs(col[i] - 1) < tol) {
+            ones++;
+          } else if (Math.abs(col[i]) < tol) {
+            zeros++;
+          }
+        }
+        if (ones === 1 && zeros === m - 1) {
+          basisOriginal.push(j);
+          inBasis.add(j);
+          if (basisOriginal.length === m) break;
+        }
+      }
+    }
+
+    if (basisOriginal.length !== m) {
+      return {
+        status: "basis_error",
+        message: "Nie udało się wyznaczyć bazy początkowej dla fazy 2.",
+        history: res1.history
+      };
+    }
+
+    const res2 = simplex(A, b, c, basisOriginal, { phase: 2 });
+
+    const B2 = A.map(row => res2.idx.map(j => row[j]));
+    const B2_inv = invertMatrix(B2);
+    const xB2 = multiplyMatrixVector(B2_inv, b);
+    const x = Array(n).fill(0);
+    res2.idx.forEach((j, k) => {
+      if (j < n) x[j] = xB2[k];
+    });
+
+    const value = x.reduce((sum, v, i) => sum + v * c[i], 0);
+
+    return {
+      status: res2.status,
+      x,
+      value,
+      history: [...res1.history, ...res2.history]
+    };
+  }
+
+  /********** Zwykły simplex (1-fazowy) **********/
+  function onePhaseSimplex(A, b, c) {
+    const m = A.length;
+    const n = A[0].length;
+
+    const basis = findIdentityBasis(A);
+    if (!basis) {
+      return {
+        status: "no_initial_basis",
+        message: "Nie znaleziono bazy tożsamościowej w A – zwykły simplex wymaga bazy startowej.",
+        history: []
+      };
+    }
+
+    const res = simplex(A, b, c, basis, { phase: "S" });
+
+    const B = A.map(row => res.idx.map(j => row[j]));
+    const B_inv = invertMatrix(B);
+    const xB = multiplyMatrixVector(B_inv, b);
+    const x = Array(n).fill(0);
+    res.idx.forEach((j, k) => {
+      x[j] = xB[k];
+    });
+
+    const value = x.reduce((sum, v, i) => sum + v * c[i], 0);
+
+    return {
+      status: res.status,
+      x,
+      value,
+      history: res.history,
+      message: res.status === "optimal"
+        ? "Zastosowano zwykły simplex z bazą tożsamościową."
+        : undefined
+    };
+  }
+
+  /********** Metoda dualna – max-flow / min-cut jak w raporcie **********/
+  function dualMethod(A, b, c) {
+    const m = A.length;
+    const n = A[0].length;
+
+    // najpierw zadanie pierwotne (dwufazowo)
+    const primal = twoPhaseSimplex(A, b, c);
+    if (primal.status !== "optimal") {
+      return {
+        status: "primal_not_optimal",
+        message: "Nie udało się optymalnie rozwiązać zadania pierwotnego.",
+        history: primal.history || []
+      };
+    }
+
+    // budowa zadania dualnego dokładnie jak w listingu 2.4
+    const At = [];
+    for (let i = 0; i < n; i++) {
+      const row = [];
+      for (let j = 0; j < m; j++) {
+        row.push(A[j][i]);
+      }
+      At.push(row);
+    }
+
+    const A_d = [];
+    for (let i = 0; i < n; i++) {
+      const row = [
+        ...At[i],
+        ...At[i].map(v => -v),
+        ...Array.from({ length: n }, (_, k) => (k === i ? 1 : 0))
+      ];
+      A_d.push(row);
+    }
+
+    const b_d = c.slice();
+
+    const c_d = [];
+    for (let i = 0; i < m; i++) c_d.push(-b[i]);
+    for (let i = 0; i < m; i++) c_d.push(b[i]);
+    for (let i = 0; i < n; i++) c_d.push(0);
+
+    const dualRes = twoPhaseSimplex(A_d, b_d, c_d);
+    if (dualRes.status !== "optimal") {
+      return {
+        status: "dual_not_optimal",
+        message: "Nie udało się optymalnie rozwiązać zadania dualnego.",
+        history: dualRes.history || [],
+        primal
+      };
+    }
+
+    const xDual = dualRes.x;
+    const u = xDual.slice(0, m);
+    const v = xDual.slice(m, 2 * m);
+    const lambda = u.map((ui, i) => ui - v[i]);
+
+    const valueDual = lambda.reduce((sum, li, i) => sum + li * b[i], 0);
+
+    return {
+      status: "optimal",
+      primal,
+      u,
+      v,
+      lambda,
+      valueDual,
+      history: dualRes.history
+    };
+  }
+
+  /********** Interfejs – iteracje **********/
+  let globalHistory = [];
+  let currentIterIndex = -1;
+
+  function showIteration(index) {
+    const infoDiv = document.getElementById("iterationInfo");
+    if (index < 0 || index >= globalHistory.length) {
+      infoDiv.textContent = "Brak dalszych iteracji.";
+      return;
+    }
+    const it = globalHistory[index];
+
+    let html = "";
+    html += "Iteracja: " + it.iter;
+    if (it.phase !== undefined && it.phase !== "") {
+      html += " (faza " + it.phase + ")";
+    }
+    html += "\n";
+    html += "Baza (indeksy kolumn 0-based): [" + it.idxBasis.join(", ") + "]\n";
+    html += "Nie-bazowe: [" + it.idxNonBasis.join(", ") + "]\n";
+    html += "Zmienna wchodząca: x_" + it.enteringVar + "\n";
+    html += "x_B (wartości zmiennych bazowych): [" + it.xB.map(v => v.toFixed(4)).join(", ") + "]\n\n";
+
+    html += "Koszty zredukowane (dla nie-bazowych):\n";
+    it.reducedCosts.forEach((v, k) => {
+      const colIdx = it.idxNonBasis[k];
+      html += "  r_" + colIdx + " = " + v.toFixed(6) + "\n";
+    });
+
+    infoDiv.textContent = html;
+  }
+
+  /********** Wczytywanie przykładu z raportu **********/
+  function loadExampleFromRaport(value) {
+    const Aarea = document.getElementById("inputA");
+    const Barea = document.getElementById("inputB");
+    const Carea = document.getElementById("inputC");
+    const methodSelect = document.getElementById("methodSelect");
+    const desc = document.getElementById("exampleDescription");
+
+    if (value === "raport_simplex") {
+      // Przykład 2.1 – simplex, A kanoniczna
+      methodSelect.value = "simplex";
+      Aarea.value = "1 0 1 2\n0 1 1 3";
+      Barea.value = "3\n4";
+      Carea.value = "1\n1\n0\n0";
+      desc.textContent =
+        "Przykład 2.1 z raportu: klasyczna metoda simplex dla zadania min x1 + x2,\n" +
+        "gdzie A ma w sobie fragment macierzy jednostkowej, a baza początkowa to x1, x2.";
+
+    } else if (value === "raport_twoPhase") {
+      // Przykład 2.2 – metoda dwufazowa
+      methodSelect.value = "twoPhase";
+      // A, b, c jak w sekcji 2.1
+      Aarea.value = "1 1 1 1\n1 0 1 -3";
+      Barea.value = "1\n0.5";
+      Carea.value = "1\n2\n3\n4";
+      desc.textContent =
+        "Przykład 2.2 z raportu: metoda dwufazowa dla zadania min x1 + 2x2 + 3x3 + 4x4,\n" +
+        "gdzie nie widać łatwo bazy początkowej – dodawane są zmienne sztuczne x5, x6.";
+
+    } else if (value === "raport_maxFlowDual") {
+      // Przykład 2.3 – max-flow / min-cut (dualizm)
+      methodSelect.value = "dual";
+      // E jak w raporcie:
+      // E = [-1 1 1 0 0 0; 0 -1 0 1 1 0; 0 0 -1 -1 0 1];
+      // A = [zeros(5,1), eye(5), eye(5); E, zeros(3,5)];
+      Aarea.value =
+        "0 1 0 0 0 0 1 0 0 0 0\n" +
+        "0 0 1 0 0 0 0 1 0 0 0\n" +
+        "0 0 0 1 0 0 0 0 1 0 0\n" +
+        "0 0 0 0 1 0 0 0 0 1 0\n" +
+        "0 0 0 0 0 1 0 0 0 0 1\n" +
+        "-1 1 1 0 0 0 0 0 0 0 0\n" +
+        "0 -1 0 1 1 0 0 0 0 0 0\n" +
+        "0 0 -1 -1 0 1 0 0 0 0 0";
+      Barea.value = "4\n2\n1\n2\n3\n0\n0\n0";
+      Carea.value = "-1\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0";
+      desc.textContent =
+        "Przykład 2.3 z raportu: zadanie maksymalnego przepływu s–t zapisane jako min (−V)\n" +
+        "i rozwiązane simplexem; następnie budowane jest zadanie dualne (min-cut),\n" +
+        "a rozwiązanie dualne λ odpowiada przekrojowi minimalnemu w sieci.";
+
+    } else {
+      desc.textContent =
+        "Wybierz przykład z listy powyżej, aby automatycznie wstawić macierze A, b, c z raportu\n" +
+        "lub pozostaw '(własne dane)' i wpisz własne macierze.";
+    }
+  }
+
+  document.getElementById("exampleSelect").addEventListener("change", (e) => {
+    loadExampleFromRaport(e.target.value);
+  });
+
+  /********** Obsługa przycisków **********/
+  document.getElementById("solveBtn").addEventListener("click", () => {
+    const statusDiv = document.getElementById("status");
+    const solutionDiv = document.getElementById("solution");
+    const iterDiv = document.getElementById("iterationInfo");
+    const nextBtn = document.getElementById("nextIterBtn");
+
+    statusDiv.textContent = "";
+    solutionDiv.textContent = "";
+    iterDiv.textContent = "";
+    nextBtn.disabled = true;
+    globalHistory = [];
+    currentIterIndex = -1;
+
+    try {
+      const A = parseMatrix(document.getElementById("inputA").value);
+      const b = parseVector(document.getElementById("inputB").value, "b");
+      const c = parseVector(document.getElementById("inputC").value, "c");
+
+      const m = A.length;
+      const n = A[0].length;
+
+      if (b.length !== m) {
+        throw new Error("Wektor b musi mieć tyle elementów, ile jest wierszy w A (" + m + ").");
+      }
+      if (c.length !== n) {
+        throw new Error("Wektor c musi mieć tyle elementów, ile jest kolumn w A (" + n + ").");
+      }
+
+      const method = document.getElementById("methodSelect").value;
+      let res;
+
+      if (method === "twoPhase") {
+        res = twoPhaseSimplex(A, b, c);
+        statusDiv.textContent = "Metoda: dwufazowy simplex\nStatus: " + res.status + (res.message ? " – " + res.message : "");
+
+        if (res.x) {
+          let txt = "Rozwiązanie x* (oryginalne zmienne):\n";
+          res.x.forEach((v, i) => {
+            txt += "x_" + i + " = " + v.toFixed(6) + "\n";
+          });
+          txt += "\nWartość funkcji kosztu cᵀx: " + res.value.toFixed(6);
+          solutionDiv.textContent = txt;
+        }
+
+        globalHistory = res.history || [];
+
+      } else if (method === "simplex") {
+        res = onePhaseSimplex(A, b, c);
+        statusDiv.textContent = "Metoda: zwykły simplex (1-fazowy)\nStatus: " +
+          res.status + (res.message ? " – " + res.message : "");
+
+        if (res.x) {
+          let txt = "Rozwiązanie x*:\n";
+          res.x.forEach((v, i) => {
+            txt += "x_" + i + " = " + v.toFixed(6) + "\n";
+          });
+          txt += "\nWartość funkcji kosztu cᵀx: " + res.value.toFixed(6);
+          solutionDiv.textContent = txt;
+        }
+
+        globalHistory = res.history || [];
+
+      } else if (method === "dual") {
+        res = dualMethod(A, b, c);
+        statusDiv.textContent = "Metoda: dualna (max-flow / min-cut)\nStatus: " +
+          res.status + (res.message ? " – " + res.message : "");
+
+        if (res.status === "optimal") {
+          const p = res.primal;
+          let txt = "Rozwiązanie zadania pierwotnego (przepływ max-flow):\n";
+          p.x.forEach((v, i) => {
+            txt += "x_" + i + " = " + v.toFixed(6) + "\n";
+          });
+          txt += "Wartość funkcji (−V): " + p.value.toFixed(6) + "\n";
+          txt += "=> V_max = " + (-p.value).toFixed(6) + "\n\n";
+
+          txt += "Rozwiązanie zadania dualnego (λ = u − v):\n";
+          res.lambda.forEach((v, i) => {
+            txt += "lambda_" + i + " = " + v.toFixed(6) + "\n";
+          });
+          txt += "\nWartość dualna λᵀb: " + res.valueDual.toFixed(6);
+          solutionDiv.textContent = txt;
+        }
+
+        globalHistory = res.history || [];
+      }
+
+      if (globalHistory.length > 0) {
+        currentIterIndex = 0;
+        showIteration(currentIterIndex);
+        nextBtn.disabled = false;
+      } else {
+        iterDiv.textContent = "Brak zapisanej historii iteracji.";
+      }
+    } catch (e) {
+      statusDiv.textContent = "Błąd: " + e.message;
+    }
+  });
+
+  document.getElementById("nextIterBtn").addEventListener("click", () => {
+    if (globalHistory.length === 0) return;
+    currentIterIndex++;
+    if (currentIterIndex >= globalHistory.length) {
+      currentIterIndex = globalHistory.length - 1;
+    }
+    showIteration(currentIterIndex);
+  });
+
+  // Na start załaduj od razu przykład simplex z raportu
+  loadExampleFromRaport("raport_simplex");
+  document.getElementById("exampleSelect").value = "raport_simplex";
+</script>
+
+</body>
+</html>
